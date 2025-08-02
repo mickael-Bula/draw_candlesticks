@@ -39,5 +39,5 @@ if __name__ == "__main__":
         period_affichage="3Y",  # N'affiche que les 3 dernières années (format pandas)
         interval="1wk",
         save_path="images/fchi_weekly.png",
-        chart_title = "CAC40 (Hebdomadaire)"
+        chart_title="CAC40 (Hebdomadaire)"
     )

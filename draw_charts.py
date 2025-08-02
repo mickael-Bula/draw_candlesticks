@@ -28,7 +28,6 @@ def plot_chart(
         save_path (str, optional): Chemin pour sauvegarder l'image. Si None, le graphique s'affiche.
         chart_title (str, optional): Titre personnalisé du graphique.
     """
-    # Téléchargement des données sur la période de calcul complète
     prices = yf.download(ticker, period=period_calcul, interval=interval, group_by="ticker", auto_adjust=False)
 
     if isinstance(prices.columns, pd.MultiIndex):
@@ -43,9 +42,12 @@ def plot_chart(
 
     expected_cols = ['Open', 'High', 'Low', 'Close', 'Volume']
     prices = prices[[col for col in expected_cols if col in prices.columns]]
+
+    if 'Volume' in prices.columns:
+        prices['Volume'] = pd.to_numeric(prices['Volume'], errors='coerce').fillna(0)
+
     prices.dropna(inplace=True)
 
-    # --- AJOUT DES INDICATEURS SUR LA PÉRIODE COMPLÈTE ---
     prices['SMA_50'] = prices['Close'].rolling(window=50).mean()
     prices['SMA_100'] = prices['Close'].rolling(window=100).mean()
 
@@ -60,10 +62,23 @@ def plot_chart(
     prices['MACDH_hist'] = macd_df['MACDh_12_26_9']
     prices['MACDS_signal'] = macd_df['MACDs_12_26_9']
 
-    # --- PRÉPARATION DU DATAFRAME POUR L'AFFICHAGE ---
     prices_display = prices.last(period_affichage).copy().dropna()
 
-    # Création de la liste d'indicateurs pour le tracé
+    if prices_display.empty:
+        print(
+            f"Attention : Le DataFrame pour le ticker {ticker} et l'intervalle {interval} est vide après le calcul des indicateurs. Veuillez ajuster la période d'affichage.")
+        return
+
+    show_volume = 'Volume' in prices.columns and interval != '1h'
+    if show_volume:
+        plot_panel_ratios = (5, 1, 1, 1)
+        rsi_panel_index = 2
+        macd_panel_index = 3
+    else:
+        plot_panel_ratios = (5, 1, 1)
+        rsi_panel_index = 1
+        macd_panel_index = 2
+
     add_plot = [
         mpf.make_addplot(prices_display['SMA_50'], label='SMA 50'),
         mpf.make_addplot(prices_display['SMA_100'], label='SMA 100'),
@@ -76,47 +91,34 @@ def plot_chart(
         mpf.make_addplot(prices_display['BBU_20_2.0'], color='cornflowerblue', linestyle='solid'),
     ])
 
-    # Le RSI et les lignes du MACD sont maintenant les seuls éléments de ce bloc
     add_plot.extend([
-        mpf.make_addplot(prices_display['RSI_14'], panel=2, ylabel='RSI'),
-        mpf.make_addplot(prices_display['MACD_line'], panel=3, ylabel='MACD', color='blue'),
-        mpf.make_addplot(prices_display['MACDS_signal'], panel=3, color='red'),
-        mpf.make_addplot(prices_display['MACDH_hist'], type='bar', panel=3, color='grey', alpha=0.5),
+        mpf.make_addplot(prices_display['RSI_14'], panel=rsi_panel_index, ylabel='RSI', color='blue')
     ])
 
-    # Tracé du graphique
+    add_plot.extend([
+        mpf.make_addplot(prices_display['MACD_line'], panel=macd_panel_index, ylabel='MACD', color='blue'),
+        mpf.make_addplot(prices_display['MACDS_signal'], panel=macd_panel_index, color='red'),
+        mpf.make_addplot(prices_display['MACDH_hist'], type='bar', panel=macd_panel_index, color='grey', alpha=0.5),
+    ])
+
     final_title = chart_title if chart_title else f"{ticker} ({interval})"
     fig, axes = mpf.plot(
         prices_display,
         type='candle',
-        volume=True,
+        volume=show_volume,
         style='yahoo',
         title=final_title,
         addplot=add_plot,
         figratio=(15, 10),
         figscale=1.5,
-        panel_ratios=(5, 1, 1, 1),
+        panel_ratios=plot_panel_ratios,
         returnfig=True
     )
 
-    # --- AJOUT DE LA VALEUR DU RSI, FIX DE L'AXE Y ET LIGNES HORIZONTALES ---
     last_rsi = prices_display['RSI_14'].iloc[-1]
 
-    rsi_ax = None
-    if axes:
-        for ax in axes:
-            if ax and ax.get_ylabel() == 'RSI':
-                rsi_ax = ax
-                break
-
-    if not pd.isna(last_rsi) and rsi_ax:
-        # Fix de l'axe Y et des graduations pour le RSI
-        rsi_ax.set_ylim(0, 100)
-        rsi_ax.set_yticks([0, 30, 50, 70, 100])
-
-        # Dessin des lignes horizontales directement sur l'axe du RSI
-        rsi_ax.axhline(70, color='red', linestyle='solid')
-        rsi_ax.axhline(30, color='green', linestyle='solid')
+    if not pd.isna(last_rsi) and axes and len(axes) > rsi_panel_index:
+        rsi_ax = axes[rsi_panel_index]
 
         rsi_label = f"{last_rsi:.2f}"
         rsi_ax.annotate(rsi_label,
@@ -127,11 +129,10 @@ def plot_chart(
                         va='center',
                         fontweight='bold')
 
-    # --- AJOUT DES LIGNES HORIZONTALES SUR LE GRAPHIQUE PRINCIPAL ---
     if horizontal_lines:
         main_ax = axes[0]
         for y, color, label in horizontal_lines:
-            main_ax.axhline(y=y, color=color, linestyle="solid", linewidth=1, label=label)
+            main_ax.axhline(y=y, color=color, linestyle="solid", linewidth=2, label=label)
         main_ax.legend()
 
     if save_path:
