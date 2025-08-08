@@ -1,107 +1,123 @@
-import yfinance as yf
-import pandas as pd
-import numpy as np
 import os
 import mplfinance as mpf
 import pandas_ta as ta
+import pandas as pd
+from sqlalchemy import text
+from sqlalchemy.engine import Engine
 
 
 def plot_chart(
-        ticker: str,
         horizontal_lines: list,
+        db_engine: Engine,
+        table_name: str,
         period_calcul: str = "1y",
         period_affichage: str = "6M",
-        interval: str = "1d",
         save_path: str = None,
         chart_title: str = None
 ):
     """
-    Génère un graphique de chandeliers avec des indicateurs.
-    Calcule les indicateurs sur une période plus longue pour éviter les données NaN.
-
-    Args:
-        ticker (str): Symbole du ticker boursier (ex: "FCHI.PA").
-        horizontal_lines (list): Liste de tuples (valeur, couleur, étiquette) pour les lignes horizontales.
-        period_calcul (str): Période de l'historique des données pour le calcul (ex: "1y").
-        period_affichage (str): Période du graphique à afficher (ex: "6M").
-        interval (str): Intervalle des bougies (ex: "1wk").
-        save_path (str, optional): Chemin pour sauvegarder l'image. Si None, le graphique s'affiche.
-        chart_title (str, optional): Titre personnalisé du graphique.
+    Génère un graphique de chandeliers en utilisant les données de la base de données.
     """
-    prices = yf.download(ticker, period=period_calcul, interval=interval, group_by="ticker", auto_adjust=False)
+    print(f"Récupération des données depuis la table {table_name}...")
 
-    if isinstance(prices.columns, pd.MultiIndex):
-        try:
-            prices = prices[ticker]
-        except KeyError:
-            prices.columns = prices.columns.swaplevel(0, 1)
-            prices = prices[ticker]
+    def get_date_offset(period_str: str):
+        unit = period_str[-1].lower()
+        value = int(period_str[:-1])
+        if unit == 'y':
+            return pd.DateOffset(years=value)
+        elif unit == 'm':
+            return pd.DateOffset(months=value)
+        else:
+            return pd.to_timedelta(period_str)
 
-    if 'Adj Close' in prices.columns:
-        prices = prices.drop(columns=['Adj Close'])
+    date_calcul = pd.to_datetime('today') - get_date_offset(period_calcul)
+    date_affichage = pd.to_datetime('today') - get_date_offset(period_affichage)
 
-    expected_cols = ['Open', 'High', 'Low', 'Close', 'Volume']
-    prices = prices[[col for col in expected_cols if col in prices.columns]]
+    query = text(f"""
+        SELECT * FROM "{table_name}"
+        WHERE date >= :start_date
+        ORDER BY date ASC
+    """)
+
+    with db_engine.connect() as conn:
+        prices = pd.read_sql(query, conn, params={'start_date': date_calcul}, index_col='date', parse_dates=['date'])
+
+    if prices.empty:
+        print(f"Attention : La table {table_name} ne contient aucune donnée pour la période demandée.")
+        return
+
+    prices.columns = prices.columns.str.capitalize().str.replace('Adj_close', 'Adj Close')
+    prices.index.name = "Date"
 
     if 'Volume' in prices.columns:
-        prices['Volume'] = pd.to_numeric(prices['Volume'], errors='coerce').fillna(0)
+        prices['Volume'] = prices['Volume'].fillna(0)
 
-    prices.dropna(inplace=True)
+    if len(prices) < 100:
+        print(
+            f"Attention : La table {table_name} ne contient pas assez de données "
+            f"pour calculer les indicateurs. ({len(prices)} < 100). "
+            f"Veuillez augmenter la période de calcul."
+        )
+        return
 
     prices['SMA_50'] = prices['Close'].rolling(window=50).mean()
     prices['SMA_100'] = prices['Close'].rolling(window=100).mean()
 
     bbands_df = ta.bbands(prices['Close'], length=20, std=2)
-    prices['BBL_20_2.0'] = bbands_df['BBL_20_2.0']
-    prices['BBM_20_2.0'] = bbands_df['BBM_20_2.0']
-    prices['BBU_20_2.0'] = bbands_df['BBU_20_2.0']
+    if bbands_df is not None:
+        prices['BBL_20_2.0'] = bbands_df['BBL_20_2.0']
+        prices['BBM_20_2.0'] = bbands_df['BBM_20_2.0']
+        prices['BBU_20_2.0'] = bbands_df['BBU_20_2.0']
 
     prices['RSI_14'] = ta.rsi(prices['Close'])
-    macd_df = ta.macd(prices['Close'])
-    prices['MACD_line'] = macd_df['MACD_12_26_9']
-    prices['MACDH_hist'] = macd_df['MACDh_12_26_9']
-    prices['MACDS_signal'] = macd_df['MACDs_12_26_9']
 
-    prices_display = prices.last(period_affichage).copy().dropna()
+    prices_display = prices[prices.index >= date_affichage].dropna()
 
     if prices_display.empty:
         print(
-            f"Attention : Le DataFrame pour le ticker {ticker} et l'intervalle {interval} est vide après le calcul des indicateurs. Veuillez ajuster la période d'affichage.")
+            f"Attention : Le DataFrame pour l'affichage est vide après le calcul des indicateurs. "
+            f"Veuillez ajuster la période d'affichage. "
+        )
         return
 
-    show_volume = 'Volume' in prices.columns and interval != '1h'
-    if show_volume:
-        plot_panel_ratios = (5, 1, 1, 1)
-        rsi_panel_index = 2
-        macd_panel_index = 3
+    if '_hourly' in table_name:
+        interval_deduit = '1h'
+    elif '_weekly' in table_name:
+        interval_deduit = '1wk'
     else:
-        plot_panel_ratios = (5, 1, 1)
-        rsi_panel_index = 1
-        macd_panel_index = 2
+        interval_deduit = '1d'
 
-    add_plot = [
-        mpf.make_addplot(prices_display['SMA_50'], label='SMA 50'),
-        mpf.make_addplot(prices_display['SMA_100'], label='SMA 100'),
-    ]
+    show_volume = 'Volume' in prices_display.columns and interval_deduit != '1h'
 
-    add_plot.extend([
-        mpf.make_addplot(prices_display['BBL_20_2.0'], color='cornflowerblue', linestyle='solid'),
-        mpf.make_addplot(prices_display['BBM_20_2.0'], color='cornflowerblue', label='Bollinger Bands (20, 2)',
-                         linestyle='solid'),
-        mpf.make_addplot(prices_display['BBU_20_2.0'], color='cornflowerblue', linestyle='solid'),
-    ])
+    add_plot = []
 
-    add_plot.extend([
-        mpf.make_addplot(prices_display['RSI_14'], panel=rsi_panel_index, ylabel='RSI', color='blue')
-    ])
+    if 'SMA_50' in prices_display.columns:
+        add_plot.append(mpf.make_addplot(prices_display['SMA_50'], panel=0, label='SMA 50'))
+    if 'SMA_100' in prices_display.columns:
+        add_plot.append(mpf.make_addplot(prices_display['SMA_100'], panel=0, label='SMA 100'))
 
-    add_plot.extend([
-        mpf.make_addplot(prices_display['MACD_line'], panel=macd_panel_index, ylabel='MACD', color='blue'),
-        mpf.make_addplot(prices_display['MACDS_signal'], panel=macd_panel_index, color='red'),
-        mpf.make_addplot(prices_display['MACDH_hist'], type='bar', panel=macd_panel_index, color='grey', alpha=0.5),
-    ])
+    if 'BBL_20_2.0' in prices_display.columns:
+        add_plot.extend([
+            mpf.make_addplot(prices_display['BBL_20_2.0'], panel=0, color='cornflowerblue', linestyle='solid'),
+            mpf.make_addplot(prices_display['BBM_20_2.0'], panel=0, color='cornflowerblue',
+                             label='Bollinger Bands (20, 2)', linestyle='solid'),
+            mpf.make_addplot(prices_display['BBU_20_2.0'], panel=0, color='cornflowerblue', linestyle='solid'),
+        ])
 
-    final_title = chart_title if chart_title else f"{ticker} ({interval})"
+    if 'RSI_14' in prices_display.columns:
+        # Assurez-vous que l'indice de panneau est correct
+        rsi_panel_index = 2 if show_volume else 1
+        add_plot.append(mpf.make_addplot(prices_display['RSI_14'], panel=rsi_panel_index, ylabel='RSI', color='blue'))
+
+    panel_ratios = [5]
+
+    if show_volume:
+        panel_ratios.append(1)
+
+    if 'RSI_14' in prices_display.columns:
+        panel_ratios.append(1)
+
+    final_title = chart_title if chart_title else f"{table_name} ({interval_deduit})"
     fig, axes = mpf.plot(
         prices_display,
         type='candle',
@@ -111,23 +127,43 @@ def plot_chart(
         addplot=add_plot,
         figratio=(15, 10),
         figscale=1.5,
-        panel_ratios=plot_panel_ratios,
+        panel_ratios=panel_ratios,
         returnfig=True
     )
 
-    last_rsi = prices_display['RSI_14'].iloc[-1]
+    last_rsi_series = prices_display.get('RSI_14', pd.Series(dtype='float64'))
+    last_rsi_value = last_rsi_series.iloc[-1] if not last_rsi_series.empty else None
 
-    if not pd.isna(last_rsi) and axes and len(axes) > rsi_panel_index:
-        rsi_ax = axes[rsi_panel_index]
+    if last_rsi_value is not None and not pd.isna(last_rsi_value):
+        rsi_ax = None
+        for ax in axes:
+            if hasattr(ax, 'get_ylabel') and ax.get_ylabel() == 'RSI':
+                rsi_ax = ax
+                break
 
-        rsi_label = f"{last_rsi:.2f}"
-        rsi_ax.annotate(rsi_label,
-                        xy=(1, last_rsi),
-                        xycoords=('axes fraction', 'data'),
-                        fontsize=9,
-                        ha='right',
-                        va='center',
-                        fontweight='bold')
+        if rsi_ax:
+            # Définir les limites de l'axe Y du panneau RSI
+            rsi_ax.set_ylim(0, 100)
+
+            # Efface la légende générée par mplfinance pour le RSI
+            if rsi_ax.legend_ is not None:
+                rsi_ax.legend_.remove()
+
+            # Utilisation de `text()` pour afficher la valeur en gras
+            # Le positionnement `y` est ajusté de 1.0 à 0.95 pour ajouter une marge
+            rsi_ax.text(
+                1.0, 0.95,
+                f'{last_rsi_value:.2f}',
+                transform=rsi_ax.transAxes,
+                ha='right',
+                va='top',
+                fontsize='x-small',
+                weight='bold',
+                bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="black", lw=1, alpha=0.8)
+            )
+            # Ajout les lignes horizontales au RSI pour les niveaux du surachat et de survente
+            rsi_ax.axhline(y=30, color='red', linestyle='solid', linewidth=1)
+            rsi_ax.axhline(y=70, color='red', linestyle='solid', linewidth=1)
 
     if horizontal_lines:
         main_ax = axes[0]
