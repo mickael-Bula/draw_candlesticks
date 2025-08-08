@@ -33,11 +33,6 @@ def plot_chart(
     date_calcul = pd.to_datetime('today') - get_date_offset(period_calcul)
     date_affichage = pd.to_datetime('today') - get_date_offset(period_affichage)
 
-    print(f"  - Période de calcul demandée: {period_calcul}")
-    print(f"  - Date de début pour la requête BDD: {date_calcul.date()}")
-    print(f"  - Période d'affichage demandée: {period_affichage}")
-    print(f"  - Date de début pour l'affichage: {date_affichage.date()}")
-
     query = text(f"""
         SELECT * FROM "{table_name}"
         WHERE date >= :start_date
@@ -46,10 +41,6 @@ def plot_chart(
 
     with db_engine.connect() as conn:
         prices = pd.read_sql(query, conn, params={'start_date': date_calcul}, index_col='date', parse_dates=['date'])
-
-    print(f"  - Nombre de lignes récupérées de la BDD: {len(prices)}")
-    if not prices.empty:
-        print(f"  - Première ligne: {prices.index[0]} / Dernière ligne: {prices.index[-1]}")
 
     if prices.empty:
         print(f"Attention : La table {table_name} ne contient aucune donnée pour la période demandée.")
@@ -81,7 +72,6 @@ def plot_chart(
     prices['RSI_14'] = ta.rsi(prices['Close'])
 
     prices_display = prices[prices.index >= date_affichage].dropna()
-    print(f"  - Nombre de lignes pour l'affichage après filtrage : {len(prices_display)}")
 
     if prices_display.empty:
         print(
@@ -98,29 +88,34 @@ def plot_chart(
         interval_deduit = '1d'
 
     show_volume = 'Volume' in prices_display.columns and interval_deduit != '1h'
-    if show_volume:
-        plot_panel_ratios = (5, 1, 1)
-        rsi_panel_index = 2
-    else:
-        plot_panel_ratios = (5, 1)
-        rsi_panel_index = 1
 
     add_plot = []
+
     if 'SMA_50' in prices_display.columns:
-        add_plot.append(mpf.make_addplot(prices_display['SMA_50'], label='SMA 50'))
+        add_plot.append(mpf.make_addplot(prices_display['SMA_50'], panel=0, label='SMA 50'))
     if 'SMA_100' in prices_display.columns:
-        add_plot.append(mpf.make_addplot(prices_display['SMA_100'], label='SMA 100'))
+        add_plot.append(mpf.make_addplot(prices_display['SMA_100'], panel=0, label='SMA 100'))
 
     if 'BBL_20_2.0' in prices_display.columns:
         add_plot.extend([
-            mpf.make_addplot(prices_display['BBL_20_2.0'], color='cornflowerblue', linestyle='solid'),
-            mpf.make_addplot(prices_display['BBM_20_2.0'], color='cornflowerblue', label='Bollinger Bands (20, 2)',
-                             linestyle='solid'),
-            mpf.make_addplot(prices_display['BBU_20_2.0'], color='cornflowerblue', linestyle='solid'),
+            mpf.make_addplot(prices_display['BBL_20_2.0'], panel=0, color='cornflowerblue', linestyle='solid'),
+            mpf.make_addplot(prices_display['BBM_20_2.0'], panel=0, color='cornflowerblue',
+                             label='Bollinger Bands (20, 2)', linestyle='solid'),
+            mpf.make_addplot(prices_display['BBU_20_2.0'], panel=0, color='cornflowerblue', linestyle='solid'),
         ])
 
     if 'RSI_14' in prices_display.columns:
+        # Assurez-vous que l'indice de panneau est correct
+        rsi_panel_index = 2 if show_volume else 1
         add_plot.append(mpf.make_addplot(prices_display['RSI_14'], panel=rsi_panel_index, ylabel='RSI', color='blue'))
+
+    panel_ratios = [5]
+
+    if show_volume:
+        panel_ratios.append(1)
+
+    if 'RSI_14' in prices_display.columns:
+        panel_ratios.append(1)
 
     final_title = chart_title if chart_title else f"{table_name} ({interval_deduit})"
     fig, axes = mpf.plot(
@@ -132,17 +127,43 @@ def plot_chart(
         addplot=add_plot,
         figratio=(15, 10),
         figscale=1.5,
-        panel_ratios=plot_panel_ratios,
+        panel_ratios=panel_ratios,
         returnfig=True
     )
 
     last_rsi_series = prices_display.get('RSI_14', pd.Series(dtype='float64'))
     last_rsi_value = last_rsi_series.iloc[-1] if not last_rsi_series.empty else None
 
-    if last_rsi_value is not None and not pd.isna(last_rsi_value) and axes and len(axes) > rsi_panel_index:
-        rsi_ax = axes[rsi_panel_index]
-        rsi_ax.axhline(y=last_rsi_value, color='red', linestyle='--', linewidth=1, label=f'RSI: {last_rsi_value:.2f}')
-        rsi_ax.legend(loc='upper right', frameon=True, fontsize='x-small')
+    if last_rsi_value is not None and not pd.isna(last_rsi_value):
+        rsi_ax = None
+        for ax in axes:
+            if hasattr(ax, 'get_ylabel') and ax.get_ylabel() == 'RSI':
+                rsi_ax = ax
+                break
+
+        if rsi_ax:
+            # Définir les limites de l'axe Y du panneau RSI
+            rsi_ax.set_ylim(0, 100)
+
+            # Efface la légende générée par mplfinance pour le RSI
+            if rsi_ax.legend_ is not None:
+                rsi_ax.legend_.remove()
+
+            # Utilisation de `text()` pour afficher la valeur en gras
+            # Le positionnement `y` est ajusté de 1.0 à 0.95 pour ajouter une marge
+            rsi_ax.text(
+                1.0, 0.95,
+                f'{last_rsi_value:.2f}',
+                transform=rsi_ax.transAxes,
+                ha='right',
+                va='top',
+                fontsize='x-small',
+                weight='bold',
+                bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="black", lw=1, alpha=0.8)
+            )
+            # Ajout les lignes horizontales au RSI pour les niveaux du surachat et de survente
+            rsi_ax.axhline(y=30, color='red', linestyle='solid', linewidth=1)
+            rsi_ax.axhline(y=70, color='red', linestyle='solid', linewidth=1)
 
     if horizontal_lines:
         main_ax = axes[0]
